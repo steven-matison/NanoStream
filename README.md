@@ -90,28 +90,29 @@ flowchart LR
     subgraph jetson["Jetson Orin Nano + Hailo-8"]
         R["render_stream.py<br/>play at 30 fps, draw overlays"]
         H[("hailo_infer_server.py<br/>127.0.0.1:5911<br/>yolov8s · plates · OCR")]
-        K["nano_keeper.py<br/>x264 + mic, always on"]
+        K["nano_keeper.py<br/>x264 + audio, always on"]
         M[("MediaMTX<br/>rtmp :1935 · preview :8889")]
         X["relay<br/>ffmpeg -c copy"]
         A["MiNiFi C++ agent<br/>(optional)"]
     end
 
-    S -- "HTTP, two clips ahead" --> R
+    S -- "HTTP byte ranges, streamed" --> R
     R -- "newest frame, JPEG" --> H
     H -- "boxes, plate text" --> R
     R -- "raw BGR, UNIX socket" --> K
     K -- "RTMP" --> M
     M --> X
     X -- "RTMPS" --> XL(["X Media Studio"])
-    R -. "hard link each clip" .-> A
+    R -. "a JPEG every 4 s, 20 s ahead<br/>/dev/shm" .-> A
     A -. "one JSON per frame" .-> R
 ```
 
 - **The renderer** (`render_stream.py`) plays each clip straight off the Mac at play speed (`clip_reader.py`: byte ranges, a second of frames decoded ahead, the next clip opened 10 s before the cut; nothing written to disk), decodes it with OpenCV, and keeps the encoder fed at the stream's frame rate. Inference runs on a side thread that always takes the newest frame, so a 1.5 s plate OCR pass never stalls the picture; the boxes trail by a frame or two. When there is nothing to play (a clip still opening, the server away), it shows a loading card instead of going silent.
 - **The Hailo daemon** (`hailo_infer_server.py`) holds three Model Zoo networks open on one VDevice under the round-robin scheduler: `yolov8s` for 80 COCO classes with NMS on the chip, `tiny_yolov4_license_plates` on each vehicle crop, and `lprnet` as a digits-only cross-check. Plate text comes from RapidOCR on the CPU, because the Hailo LPRNet can only emit digits.
-- **The keeper** (`nano_keeper.py`) owns the x264 encoder, the mic and the publish. The renderer hands it raw frames over a UNIX socket. When the frames stop, it holds the last one for 1.5 s and then shows the NANO STREAM card with a counter and the board's temperatures, so a renderer restart, a skipped clip or a crash never reaches the viewer.
+- **The keeper** (`nano_keeper.py`) owns the x264 encoder, the audio input and the publish. The renderer hands it raw frames over a UNIX socket. When the frames stop, it holds the last one for 1.5 s and then shows the NANO STREAM card with a counter and the board's temperatures, so a renderer restart, a skipped clip or a crash never reaches the viewer.
 - **MediaMTX** is the local RTMP server: the keeper publishes to it, the browser previews from it, and the relay copies it to X.
 - **The relay** is a static ffmpeg doing `-c copy` to `rtmps://a.live.x.com:443/x/<key>`, at about 3 % of one core.
+- **The sampler** (`sampler.py`) is a second reader on the same clips, 20 s ahead of the picture. It hands the MiNiFi C++ agent one masked JPEG every 4 s in `/dev/shm/minifi-detect/frames`, and the agent's JSONs come back as the MiNiFi bar along the bottom. Nothing of it touches the Jetson's disk ([The MiNiFi bar](#the-minifi-bar)).
 
 <div align="center">
 <img src="docs/assets/nano-stream-card.jpg" alt="The NANO STREAM card the keeper shows while the renderer is away" width="640">
@@ -125,7 +126,7 @@ Start in this order. Each start sends its output to a log under `/tmp` and reads
 ```bash
 systemctl --user status hailo-infer mediamtx       # both installed and started by install.sh
 nano-stream health                                 # the daemon's models and the Hailo die temperature
-KEEPER_ARGS="--audio plughw:2,0" nano-stream keeper    # with a USB mic; arecord -l lists the cards
+KEEPER_ARGS="--audio plughw:CARD=Track,DEV=0" nano-stream keeper    # a USB sound card's input, by card name; arecord -l lists them
 nano-stream start http://<mac-ip>:8787/
 nano-stream relay                                  # only for X
 nano-stream status                                 # keeper, renderer, relay, the die
@@ -142,7 +143,7 @@ nano-stream keeper-stop                            # takes the stream itself dow
 | Command | What it does |
 |---|---|
 | `nano-stream next` | skips the clip playing; the renderer restarts at the next one with the same options, and the keeper covers the gap |
-| `nano-stream mic plughw:3,0` | swaps the keeper's mic in one step (`none` for the silent track); the stream gaps for the keeper's restart, and the command prints how long |
+| `nano-stream mic plughw:CARD=Track,DEV=0` | swaps the keeper's audio input in one step (`none` for the silent track); the stream gaps for the keeper's restart, and the command prints how long |
 | `nano-stream keeper-restart` | restarts the keeper with the url and options it last ran with |
 | `nano-stream agent-pin 4,5 15` | one-shot pin of the MiNiFi C++ agent, every thread, for when the renderer is not running. While a show is up the renderer owns the pin and puts this back within 2 s |
 
@@ -177,7 +178,7 @@ Renderer options go in `NANO_STREAM_ARGS` before `start`:
 | `--tune none` | `zerolatency` | x264 with B-frames and lookahead back, for a better picture at the same bitrate with a little more encoder delay and CPU; give the keeper the same in `KEEPER_ARGS` |
 | `--stall S` | 8 | seconds the encoder may refuse frames before it is replaced |
 | `--intro S` | 3 | seconds of the NANO STREAM card before the first clip |
-| `--audio plughw:N,0` | silent | a mic on the renderer's own encoder, when it runs without a keeper |
+| `--audio plughw:N,0` | silent | an audio input on the renderer's own encoder, when it runs without a keeper |
 
 `nano-stream start` sets `--source`, `--url`, `--log` and `--daemon` itself.
 
@@ -291,7 +292,7 @@ A walk of one 9.6-minute clip at 1 frame/s with the telemetry masked found 1,214
 - **Burned-in telemetry fools the detector.** Left in, the OCR reads `LATERAL` and `000 GS` as plates and the detector counts the G-force marker as a kite. `--mask-hud pdr` blacks those zones out of what inference sees.
 - **The bare Hailo-8 module runs hot** and throttles past 90 °C; the panel shows the die so a slowdown is easy to place.
 - **`renice -p <pid>` reaches one thread on Linux.** `agent-pin` renices every task of the agent and pins all of them with `taskset -a`.
-- **A static ffmpeg opens some USB mics only through ALSA's plug layer.** Use `plughw:N,0`, not `hw:N,0`. The dev kit's USB-C port is device mode; plug the mic into a Type-A port.
+- **A static ffmpeg opens some USB audio devices only through ALSA's plug layer.** Use `plughw:`, not `hw:`, and name the card (`plughw:CARD=Track,DEV=0`): card numbers move when devices come and go. The dev kit's USB-C port is device mode; plug the sound card into a Type-A port.
 
 ## The batch walker
 

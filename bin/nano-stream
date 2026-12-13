@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # nano-stream: run the Nano Stream pieces on a Jetson. One pid file and one log per piece.
 #
-#   nano-stream keeper [url]            the always-on encoder + mic + NANO STREAM card, publishing to url
-#                                       (default rtmp://127.0.0.1:1935/nano); KEEPER_ARGS="--audio plughw:<card>,0"
+#   nano-stream keeper [url]            the always-on encoder + audio + NANO STREAM card, publishing to url
+#                                       (default rtmp://127.0.0.1:1935/nano); KEEPER_ARGS="--audio plughw:CARD=<name>,DEV=0"
 #   nano-stream keeper-stop
 #   nano-stream keeper-restart          stop and start the keeper with the url and args it last ran with
-#   nano-stream mic <device|none>       swap the keeper's mic (e.g. plughw:2,0; arecord -l lists the cards)
+#   nano-stream mic <device|none>       swap the keeper's audio input (e.g. plughw:CARD=Track,DEV=0; arecord -l lists the cards)
 #   nano-stream start <source> [url]    source: a file, a directory/mount, or http://<mac>:8787/
 #   nano-stream next                    restart the renderer at the clip after the one playing
 #   nano-stream stop                    the renderer only; the keeper and the relay stay up
@@ -26,7 +26,7 @@
 #   X_INGEST           X's RTMPS ingest                       rtmps://a.live.x.com:443/x
 #   X_STREAM_ENV       the file holding the X key             ~/.x-stream.env
 #   NANO_STREAM_ARGS   extra renderer options, e.g. "--start-at 250123", "--hours 9-15", "--no-minifi"
-#   KEEPER_ARGS        extra keeper options, e.g. "--audio plughw:2,0", "--width 1920 --height 1080"
+#   KEEPER_ARGS        extra keeper options, e.g. "--audio plughw:CARD=Track,DEV=0", "--width 1920 --height 1080"
 
 # The renderer, the keeper and the relay append to the log their wrapper loop also writes to.
 # shellcheck disable=SC2094

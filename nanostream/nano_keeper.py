@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The always-on half of Nano Stream: it owns the x264 encoder,
-the mic and the RTMP publish, and never stops sending.
+the audio input and the RTMP publish, and never stops sending.
 
-    python3 nano_keeper.py --url rtmp://127.0.0.1:1935/nano --audio plughw:2,0
+    python3 nano_keeper.py --url rtmp://127.0.0.1:1935/nano --audio plughw:CARD=Track,DEV=0
 
 render_stream.py connects to its UNIX socket (--url unix:/tmp/nano-keeper.sock)
 and sends raw frames. While frames arrive they go straight to the encoder. When
