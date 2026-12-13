@@ -496,9 +496,15 @@ class Encoder:
         self.started = time.time()
         if audio:
             # a live ALSA capture (plughw:<card>,0: the plug layer converts the
-            # mic's own format); mono in, stereo AAC out, small gaps resampled
-            audio_in = ["-thread_queue_size", "2048", "-f", "alsa", "-ac", "1", "-ar", "48000", "-i", audio]
-            audio_out = ["-c:a", "aac", "-b:a", "96k", "-ac", "2", "-af", "aresample=async=1000"]
+            # card's own format), opened as two channels; both inputs are summed
+            # onto both sides, so a source on either input plays centred (mono
+            # on a stereo AAC track); small gaps resampled. (-ac 1 on the input
+            # never took: the alsa demuxer opened stereo and a source on input 1
+            # played on the left only, 2026-12-13.)
+            audio_in = ["-thread_queue_size", "2048", "-f", "alsa", "-channels", "2", "-sample_rate", "48000",
+                        "-i", audio]
+            audio_out = ["-c:a", "aac", "-b:a", "96k", "-ac", "2",
+                         "-af", "pan=stereo|c0=c0+c1|c1=c0+c1,aresample=async=1000"]
         else:
             audio_in = ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
             audio_out = ["-c:a", "aac", "-b:a", "96k"]
