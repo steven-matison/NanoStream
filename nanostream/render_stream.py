@@ -691,9 +691,9 @@ def main():
                          "waits on its scores); none leaves the agent where it is")
     ap.add_argument("--minifi-nice", type=int, default=15, help="the lowest priority the agent's threads run at")
     ap.add_argument("--minifi-fps", type=float, default=0.25, help="the agent flow's sampling rate, frames per second")
-    ap.add_argument("--minifi-sync", type=float, default=0.9,
+    ap.add_argument("--minifi-sync", type=float, default=0.0,
                     help="before a clip plays, hold on the card until the agent has scored this share of its "
-                         "frames, so the bar is in step from the clip's first second (0 = never wait)")
+                         "frames (0, the default, never waits: the picture plays and the bar catches up)")
     ap.add_argument("--minifi-wait", type=float, default=900,
                     help="the longest that hold lasts, in seconds; then the clip plays anyway")
     a = ap.parse_args()

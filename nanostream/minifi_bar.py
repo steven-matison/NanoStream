@@ -19,9 +19,9 @@ module reads those JSONs and draws, under the G and RPM meters:
 Matching is by clip (video.clip, the file stem) and video.t_s against the
 playhead, so the bar shows the agent's own result for the second on screen.
 The renderer keeps two clips ahead (--lookahead) and hands each one to the
-agent as its download finishes, then holds a clip on the card until the agent
-has scored most of it (--minifi-sync); with two ahead that hold is usually
-already over, and the bar's state chip says where the agent is.
+agent as its download finishes. The picture never waits for the agent: the
+bar's state chip says where it is and it catches up. --minifi-sync 0.9 brings
+back the hold on the card until the agent has scored most of a clip.
 
 Disk (the Nano's eMMC is the only disk): a hard link shares the cache file's
 blocks, and the agent reads a clip only while ExtractVideoFrames walks it
