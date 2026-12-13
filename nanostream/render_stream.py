@@ -6,18 +6,19 @@ frame, and push it as one RTMP stream (Nano Stream).
     python3 render_stream.py --source http://<mac>:8787/ --url rtmp://127.0.0.1:1935/nano
 
 One process: cv2 reads the files in order (a file, a directory, or the Mac's
-http listing through dashcam_walker's cache), every frame goes to the daemon's
+http listing, played straight off the server with clip_reader), every frame goes to the daemon's
 /detect (~22 ms on the chip), every --plates-every Nth frame to /plates, the
 boxes and plate text are drawn and held between reads, and the BGR frames are
 piped into ffmpeg (libx264 + silent AAC, X rejects video-only) that publishes to
 --url. The encoder is the static ffmpeg in the venv (imageio-ffmpeg), because
 the Orin Nano has no hardware encoder and NVIDIA's ffmpeg build has no x264.
 
-The stream never goes silent. The next clips (--lookahead) are fetched in the
-background while the current one plays; if the next is not there yet when the clip ends, the last
-frame is held on screen at the stream's frame rate until it is. A download
-that fails is retried, a clip that is gone from the listing (404) is skipped,
-and the listing is read again on every pass so the server can change its set.
+The stream never goes silent. An http clip is read off the server at play
+speed with byte ranges, never downloaded: clip_reader decodes about a second
+ahead, and the next clip is opened --preopen seconds before the current one
+ends, so the cut is immediate. A clip that will not open is retried, one that
+is gone from the listing (404) is skipped, and the listing is read again on
+every pass so the server can change its set.
 Frames go to ffmpeg through a bounded queue; when ffmpeg stops taking them
 (the RTMP side is dead) the encoder is killed and started again. No
 -rw_timeout on the output: with it, this ffmpeg's RTMP writer stalls after
@@ -37,14 +38,11 @@ objects seen this run, small (HailoTally follows boxes pass to pass; a track
 counts after 3 passes), with the clock and the clip on the right.
 
 The MiNiFi bar (minifi_bar.py) runs along the bottom, under the G and
-RPM meters: every clip the renderer has on disk is hard-linked into the C++
-agent's ListFile folder (--minifi-clips), and the bar draws the agent's own
-per-frame JSONs (--minifi-meta) for the clip and second on screen. --no-minifi
-turns it off.
+RPM meters, and draws the agent's own per-frame JSONs (--minifi-meta) for the
+clip and second on screen. --no-minifi turns it off.
 
-Writes: --log, the http cache under --cache (a played clip's copy is removed, old
-ones pruned on start), the links in --minifi-clips, and the agent's JPEGs under
---minifi-out that were written during this run (pruned after --out-keep-min).
+Writes: --log, and the agent's JPEGs under --minifi-out that were written
+during this run (pruned after --out-keep-min). No clip is written to disk.
 """
 
 import argparse
@@ -70,6 +68,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from clip_reader import ClipReader, probe  # noqa: E402
 from dashcam_walker import list_videos, mask_hud, HUD_MASKS  # noqa: E402
 try:
     # the MiNiFi C++ bar, minifi_bar.py beside this file
@@ -81,7 +80,7 @@ VEHICLES = {"car", "truck", "bus", "motorcycle"}
 ORANGE, GREEN, WHITE = (0, 140, 255), (60, 220, 0), (255, 255, 255)
 NANO_GREEN = (90, 220, 118)
 BAND_H = 40
-FETCH_BLOCK = 4 * 1024 * 1024     # one synced write of a download; a read waits behind one at most
+STALL_GIVE_UP = 45.0      # seconds with no frame from a clip before the renderer moves on
 
 
 # the top band's counter slots, fixed so the band never reflows: (label, Hailo labels, colour).
@@ -631,25 +630,6 @@ class KeeperSink:
     close = kill
 
 
-def prune_cache(cache, keep_h, log):
-    """Leftovers from earlier runs: every half-written .part, and clips older
-    than keep_h hours. A clip from the last few hours stays, so a restart
-    reuses it instead of downloading it again."""
-    if not keep_h or not os.path.isdir(cache):
-        return
-    cut, gone, freed = time.time() - keep_h * 3600, 0, 0
-    for e in os.scandir(cache):
-        try:
-            st = e.stat()
-            if e.is_file() and (e.name.endswith(".part") or st.st_mtime < cut):
-                os.remove(e.path)
-                gone, freed = gone + 1, freed + st.st_size
-        except OSError:
-            pass
-    if gone:
-        log(f"cache: removed {gone} stale file(s), {freed / 1e9:.1f} GB, from {cache}")
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--source", required=True)
@@ -670,19 +650,16 @@ def main():
                          "the plate OCR and the agent share the CPU)")
     ap.add_argument("--min-score", type=float, default=0.4)
     ap.add_argument("--loop", action="store_true", help="start over at the end of the list")
-    ap.add_argument("--cache", default=os.environ.get("NANOSTREAM_CACHE", "/tmp/nano-stream-cache"))
-    ap.add_argument("--cache-keep-h", type=float, default=24,
-                    help="on start, drop cached clips older than this many hours, and every .part (0 keeps all)")
     ap.add_argument("--log", default="/tmp/nano-stream.log")
     ap.add_argument("--records", help="also append one JSON record per plate pass here")
     ap.add_argument("--mask-hud", default="pdr", choices=sorted(HUD_MASKS),
                     help="black out a burned-in telemetry overlay before inference; the picture keeps it")
     ap.add_argument("--stall", dest="stall_s", type=float, default=8.0,
                     help="seconds the encoder may refuse frames before it is restarted")
-    ap.add_argument("--fetch-retries", type=int, default=4)
-    ap.add_argument("--lookahead", type=int, default=2,
-                    help="clips downloaded (and handed to the agent) ahead of the one playing, one download at a time; "
-                         "2 lets the agent use a long clip's play time to get ahead of a short one")
+    ap.add_argument("--open-retries", type=int, default=4,
+                    help="tries at opening a clip off the server before it is skipped; a 404 skips it at once")
+    ap.add_argument("--preopen", type=float, default=10.0,
+                    help="seconds before a clip ends that the next one is opened, so the cut is immediate")
     ap.add_argument("--audio", help="ALSA capture for live commentary, e.g. plughw:2,0 (default: silent track)")
     ap.add_argument("--intro", type=float, default=3.0, help="seconds of the Nano card before the first clip")
     ap.add_argument("--skip", type=int, default=0, help="skip the first N videos after sorting (first pass only)")
@@ -724,11 +701,10 @@ def main():
         if MiniFiFeed is None:
             log("minifi_bar.py not found beside render_stream.py; no MiNiFi bar")
         else:
-            mfeed = MiniFiFeed(a.minifi_meta, a.minifi_clips, log, keep_links=max(a.lookahead, 1) + 1,
+            mfeed = MiniFiFeed(a.minifi_meta, a.minifi_clips, log, keep_links=2,
                                out_dir=a.minifi_out, out_keep_min=a.out_keep_min)
             mbar = MiniFiBar(mfeed)
             log(f"minifi bar: clips -> {a.minifi_clips}, JSONs <- {a.minifi_meta}")
-    prune_cache(a.cache, a.cache_keep_h, log)
     all_cores = sorted(os.sched_getaffinity(0))
     play_cores = None
     if mfeed is not None and a.minifi_cores != "none":
@@ -742,8 +718,8 @@ def main():
     playing = {"local": None}
 
     def on_term(signum, _frame):
-        # stop and next end the renderer with SIGTERM: hand back the link of the
-        # clip on screen so it never outlives its cache copy, then go
+        # stop and next end the renderer with SIGTERM: hand back the agent's link
+        # to a clip on a local mount, then go
         if mfeed is not None and playing["local"]:
             mfeed.release(playing["local"])
         log(f"signal {signum}: exiting")
@@ -817,122 +793,10 @@ def main():
 
     threading.Thread(target=worker, daemon=True).start()
 
-    # --- the fetch side: --lookahead clips ahead, one download at a time, in the background ---
-    fetches = {}
-
-    def fetch_with_progress(url, prog):
-        """dashcam_walker.fetch_to_cache with a byte counter for the card; the
-        file lands as .part and is renamed when complete, so a partial copy is
-        never mistaken for a cached one."""
-        os.makedirs(a.cache, exist_ok=True)
-        local = os.path.join(a.cache, urllib.parse.unquote(url.rsplit("/", 1)[-1]))
-        prog.update({"bytes": 0, "total": None, "t0": time.time()})
-        wait_for_space(head_size(url), url, local)
-        prog["t0"] = time.time()
-        with urllib.request.urlopen(url, timeout=60) as r:
-            prog["total"] = int(r.headers.get("Content-Length") or 0) or None
-            fetch_body(r, local, prog)
-        os.replace(local + ".part", local)
-        secs = max(time.time() - prog["t0"], 0.001)
-        log(f"fetched {prog['bytes'] / 1e6:.0f} MB in {secs:.0f} s ({prog['bytes'] * 8 / secs / 1e6:.0f} Mbit/s): {url}")
-        return local
-
-    def head_size(url):
-        try:
-            with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=10) as r:
-                return int(r.headers.get("Content-Length") or 0)
-        except Exception:
-            return 0
-
-    def wait_for_space(size, url, local):
-        """A clip fetched ahead waits for room: the cache keeps a GB free, and a
-        played clip's copy is deleted as soon as it ends. It waits only while a
-        clip this run is playing or has fetched ahead can still free that room."""
-        warned = False
-        while shutil.disk_usage(a.cache).free < size + 1e9:
-            owned = {playing["local"]} | {h["local"] for h in fetches.values()}
-            others = [p for p in owned if p and p != local and os.path.exists(p)]
-            if not others:
-                log(f"cache: under {(size + 1e9) / 1e9:.1f} GB free and nothing to wait on; fetching {url} anyway")
-                return
-            if not warned:
-                log(f"cache: waiting for {(size + 1e9) / 1e9:.1f} GB free before {url}")
-                warned = True
-            time.sleep(5)
-
-    def fetch_body(r, local, prog):
-        """Write the clip in 4 MB blocks, each one on the eMMC before the next is
-        read. Left to the page cache, a 1.4 GB download goes to disk in one burst
-        when it ends. Synced every 32 MB and written flat out, it held the eMMC
-        busy for the whole download, one 3 s write after another, and the clip
-        on screen waited behind them: the keeper showed the card for 3.6 and
-        4.3 s. So a block is small enough that a read waits a fraction of a
-        second for it, and while a clip is playing the download rests after each
-        block for twice the time the block took to write, which leaves the eMMC
-        idle two thirds of the time. A clip fetched ahead has minutes to arrive.
-        With nothing playing the picture is waiting on this clip: no rest."""
-        with open(local + ".part", "wb") as f:
-            while True:
-                chunk = r.read(FETCH_BLOCK)
-                if not chunk:
-                    break
-                t0 = time.perf_counter()
-                f.write(chunk)
-                f.flush()
-                os.fdatasync(f.fileno())
-                prog["bytes"] += len(chunk)
-                if playing["local"]:
-                    time.sleep(min(2 * (time.perf_counter() - t0), 2.0))
-
-    def cached(url):
-        """A complete copy already in the cache (same size as the server's), left
-        by an earlier run; a restart then starts in seconds, not minutes."""
-        local = os.path.join(a.cache, urllib.parse.unquote(url.rsplit("/", 1)[-1]))
-        if not os.path.exists(local):
-            return None
-        try:
-            req = urllib.request.Request(url, method="HEAD")
-            with urllib.request.urlopen(req, timeout=10) as r:
-                size = int(r.headers.get("Content-Length") or -1)
-        except Exception:
-            return None
-        if size > 0 and os.path.getsize(local) == size:
-            log(f"cached copy used ({size / 1e6:.0f} MB): {url}")
-            return local
-        return None
-
-    def fetch_with_retry(url, prog):
-        hit = cached(url)
-        if hit:
-            return hit
-        for attempt in range(1, a.fetch_retries + 1):
-            try:
-                return fetch_with_progress(url, prog)
-            except urllib.error.HTTPError as e:
-                if e.code == 404:
-                    log(f"gone from the server (404), skipping: {url}")
-                    return None
-                log(f"fetch {attempt}/{a.fetch_retries} failed HTTP {e.code}: {url}")
-            except Exception as e:
-                log(f"fetch {attempt}/{a.fetch_retries} failed ({e.__class__.__name__}: {e}): {url}")
-            time.sleep(min(5 * attempt, 20))
-        return None
-
-    def start_fetch(url):
-        if not url.startswith("http") or url in fetches:
-            return
-        h = {"done": threading.Event(), "local": None, "prog": {}}
-        fetches[url] = h
-
-        def run():
-            h["local"] = fetch_with_retry(url, h["prog"])
-            if mfeed is not None and h["local"]:
-                mfeed.feed(h["local"])      # the agent starts on it while the clip before plays
-            h["done"].set()
-        fetch_pool.submit(run)
-
-    # one download at a time, in the order asked: two on one link halve each other
-    fetch_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="fetch")
+    # --- the open side: a clip is played straight off the server, never downloaded ---
+    # local clips are handed to the agent on this thread: a clip on a mount is copied, not
+    # linked, and a copy must not hold the picture
+    feed_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="feed")
 
     # --- the encoder side ---
     enc = {"e": None, "w": a.width, "h": None, "last": None, "audio": a.audio}
@@ -1051,6 +915,33 @@ def main():
         log(f"minifi: {got} of {need} frames scored for {name} after {time.time() - t0:.0f} s"
             + ("" if got >= need else "; playing anyway"))
 
+    def open_clip(path, name):
+        """Open a clip off the server, retrying with the stream held on the card;
+        None when it is gone (404), unplayable, or never opens."""
+        for attempt in range(1, a.open_retries + 1):
+            verdict = probe(path)
+            if verdict == "gone":
+                log(f"gone from the server (404), skipping: {path}")
+                return None
+            if verdict == "no-ranges":
+                log(f"the server answers no byte ranges, so {path} cannot be played off it; "
+                    "update the Mac to mac/serve-clips.py (bash mac/install-launchd.sh <folder>)")
+            elif verdict == "ok":
+                reader = ClipReader(path)
+                if not reader.opened.wait(0.5):
+                    hold("Loading the next clip", {"done": reader.opened}, name)
+                if reader.wait_open(0):
+                    return reader
+                log(f"open {attempt}/{a.open_retries} failed ({reader.error}): {path}")
+                reader.close()
+            else:
+                log(f"open {attempt}/{a.open_retries}: the server is not answering for {path}")
+            if attempt < a.open_retries:
+                ev = threading.Event()
+                threading.Timer(min(5 * attempt, 20), ev.set).start()
+                hold("Waiting for the video server", {"done": ev}, name)
+        return None
+
     # --- the play loop ---
     done_names = set()
     first_pass = True
@@ -1090,48 +981,56 @@ def main():
             done_names.clear()
             continue
         log(f"{len(pending)} video(s) to play of {len(videos)} listed")
+        nxt = None                  # (path, ClipReader) opened ahead of the cut
         for i, path in enumerate(pending):
             name = os.path.basename(path)
             done_names.add(name)
-            start_fetch(path)
-            if path.startswith("http"):
-                h = fetches.pop(path)
-                if not h["done"].is_set():
-                    hold("Loading the next clip", h, name)
-                local = h["local"]
-                if local is None:
+            reader = nxt[1] if nxt and nxt[0] == path else None
+            if nxt and reader is None:
+                nxt[1].close()
+            nxt = None
+            if reader is not None and not reader.wait_open(0):
+                if not reader.opened.is_set():
+                    hold("Loading the next clip", {"done": reader.opened}, name)
+                if not reader.wait_open(0):
+                    log(f"the clip opened ahead failed ({reader.error}); opening it again: {path}")
+                    reader.close()
+                    reader = None
+            if reader is None:
+                reader = open_clip(path, name)
+                if reader is None:
                     continue
-            else:
-                local = path
-            # the clips ahead download only now, so they never share the link with
-            # the clip we were waiting on, and they queue behind each other
-            ahead = pending[i + 1:i + 1 + max(a.lookahead, 1)]
-            for nxt in ahead:
-                start_fetch(nxt)
-            if mfeed is not None:
-                # on the fetch thread: a clip on a mount is copied, not linked, and a copy
-                # must not hold the picture (http clips are handed over as they land)
-                fetch_pool.submit(mfeed.feed, local)    # a no-op for a clip already handed over
-                for nxt in ahead:
-                    if not nxt.startswith("http"):
-                        fetch_pool.submit(mfeed.feed, nxt)
-            cap = cv2.VideoCapture(local)
-            if not cap.isOpened():
-                log(f"cannot open {path}")
-                continue
+            local = None if path.startswith("http") else path
+            if mfeed is not None and local:
+                feed_pool.submit(mfeed.feed, local)     # a no-op for a clip already handed over
             playing["local"] = local
-            src_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-            duration = (cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0) / src_fps
-            stem = os.path.splitext(os.path.basename(local))[0]     # the agent's video.clip
+            src_fps = reader.fps
+            duration = reader.duration
+            stem = os.path.splitext(urllib.parse.unquote(name))[0]     # the agent's video.clip
             if mfeed is not None and a.minifi_sync > 0:
                 wait_for_agent(stem, duration, name)
             stats["clips"] += 1
             log(f"playing {name} @ {src_fps:.2f} fps")
             n = 0
+            stalled = None
             while True:
-                ok, frame = cap.read()
-                if not ok:
+                try:
+                    frame = reader.read(timeout=0.5)
+                except queue.Empty:
+                    # the network is slow: the keeper holds the last frame, then its card
+                    stalled = stalled or time.time()
+                    if time.time() - stalled > STALL_GIVE_UP:
+                        log(f"no frame from {name} for {STALL_GIVE_UP:.0f} s at frame {n}; moving on")
+                        break
+                    continue
+                if stalled:
+                    log(f"{name}: frames again after {time.time() - stalled:.1f} s at frame {n}")
+                    stalled = None
+                if frame is None:
                     break
+                if (nxt is None and i + 1 < len(pending) and reader.frames
+                        and n >= reader.frames - a.preopen * src_fps):
+                    nxt = (pending[i + 1], ClipReader(pending[i + 1]))
                 frame = resize(frame)
                 # hand the newest frame to the worker only when it is idle; a
                 # JPEG at quality 80 costs ~3 ms here
@@ -1154,15 +1053,16 @@ def main():
                 if n % 900 == 0:
                     log(f"{name} {n} frames, {len(dets)} objects, {state['passes']} inference passes, "
                         f"last {infer_ms:.0f} ms, encoder frame {enc['e'].n}")
-            cap.release()
+            if reader.error:
+                log(f"{name}: reader stopped at frame {n} of {reader.frames} ({reader.error})")
+            elif reader.frames and n < reader.frames - src_fps:
+                log(f"{name}: ended at frame {n} of {reader.frames}")
+            reader.close()
             playing["local"] = None
-            if mfeed is not None:
+            if mfeed is not None and local:
                 mfeed.release(local)
-            if local != path:
-                try:
-                    os.remove(local)
-                except OSError:
-                    pass
+        if nxt:
+            nxt[1].close()
         if not a.loop:
             break
     state["stop"] = True

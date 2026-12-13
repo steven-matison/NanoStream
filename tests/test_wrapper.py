@@ -112,10 +112,6 @@ def test_end_of_list_stops_and_next_reads_the_logged_name(tmp_path):
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     env, run_dir = fake_env(tmp_path)
     env["HAILO_INFER_URL"] = f"http://127.0.0.1:{srv.server_address[1]}"
-    cache = tmp_path / "cache"
-    cache.mkdir()
-    (cache / "250106_153556_00001 A.MP4").write_bytes(b"v")
-    env["NANOSTREAM_CACHE"] = str(cache)
     py = tmp_path / "fake-python"                       # a renderer that plays one clip and ends the list (rc 0)
     py.write_text('#!/bin/sh\nL=/dev/null; p=""\nfor a in "$@"; do [ "$p" = "--log" ] && L=$a; p=$a; done\n'
                   'echo "playing 250106_153556_00001%20A.MP4 @ 30.00 fps" >> "$L"\nexit 0\n')
@@ -129,7 +125,6 @@ def test_end_of_list_stops_and_next_reads_the_logged_name(tmp_path):
         assert "finished the list" in (run_dir / "nano-stream.log").read_text()
         r = run(env, "next")                                        # the logged name is url-encoded and upper-case
         assert "skipped 250106_153556_00001 A.MP4" in r.stdout
-        assert not (cache / "250106_153556_00001 A.MP4").exists()
         assert "--start-at 250106_153556_00001 A.MP4~" in (run_dir / "nano-stream.args").read_text()
         assert (run_dir / "nano-stream.url").read_text() == "rtmp://x/y"
     finally:

@@ -3,7 +3,7 @@ import os
 import re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-WRAPPER_SET = {"--source", "--url", "--log", "--daemon", "--cache"}  # nano-stream start and NANOSTREAM_CACHE set these
+WRAPPER_SET = {"--source", "--url", "--log", "--daemon"}  # nano-stream start sets these
 
 
 def renderer_flags():

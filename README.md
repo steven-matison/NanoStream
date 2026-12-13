@@ -107,7 +107,7 @@ flowchart LR
     A -. "one JSON per frame" .-> R
 ```
 
-- **The renderer** (`render_stream.py`) downloads the next clip while the current one plays, decodes it with OpenCV, and keeps the encoder fed at the stream's frame rate. Inference runs on a side thread that always takes the newest frame, so a 1.5 s plate OCR pass never stalls the picture; the boxes trail by a frame or two. When there is nothing to play (a fetch still running, the server away), it shows a loading card with the download's progress instead of going silent.
+- **The renderer** (`render_stream.py`) plays each clip straight off the Mac at play speed (`clip_reader.py`: byte ranges, a second of frames decoded ahead, the next clip opened 10 s before the cut; nothing written to disk), decodes it with OpenCV, and keeps the encoder fed at the stream's frame rate. Inference runs on a side thread that always takes the newest frame, so a 1.5 s plate OCR pass never stalls the picture; the boxes trail by a frame or two. When there is nothing to play (a clip still opening, the server away), it shows a loading card instead of going silent.
 - **The Hailo daemon** (`hailo_infer_server.py`) holds three Model Zoo networks open on one VDevice under the round-robin scheduler: `yolov8s` for 80 COCO classes with NMS on the chip, `tiny_yolov4_license_plates` on each vehicle crop, and `lprnet` as a digits-only cross-check. Plate text comes from RapidOCR on the CPU, because the Hailo LPRNet can only emit digits.
 - **The keeper** (`nano_keeper.py`) owns the x264 encoder, the mic and the publish. The renderer hands it raw frames over a UNIX socket. When the frames stop, it holds the last one for 1.5 s and then shows the NANO STREAM card with a counter and the board's temperatures, so a renderer restart, a skipped clip or a crash never reaches the viewer.
 - **MediaMTX** is the local RTMP server: the keeper publishes to it, the browser previews from it, and the relay copies it to X.
@@ -164,8 +164,8 @@ Renderer options go in `NANO_STREAM_ARGS` before `start`:
 | `--plates-every N` | 10, or 30 with the bar | the plate pass on every Nth inference pass; the rest are detection only |
 | `--records <file>` | | also append one JSON record per plate pass to this file |
 | `--no-minifi` | bar on | no MiNiFi bar and no clips handed to the agent |
-| `--lookahead N` | 2 | clips downloaded ahead of the one playing, one at a time, and handed to the agent as each download finishes |
-| `--fetch-retries N` | 4 | tries at a clip's download before it is skipped; a 404 skips it at once |
+| `--preopen S` | 10 | seconds before a clip ends that the next one is opened off the server, so the cut is immediate |
+| `--open-retries N` | 4 | tries at opening a clip before it is skipped; a 404 skips it at once |
 | `--minifi-fps F` | 0.25 | the agent flow's Frames Per Second. The sync hold counts the frames a clip should have by it, so keep it equal to the flow's ([The MiNiFi bar](#the-minifi-bar)) |
 | `--minifi-cores 4,5` | 4,5 | cores the agent is held to while a clip plays. It gets every core while the picture waits on its scores. `none` leaves it alone. Re-applied every 2 s |
 | `--minifi-nice N` | 15 | lowest priority the agent's threads run at. The renderer only raises it |
@@ -175,10 +175,9 @@ Renderer options go in `NANO_STREAM_ARGS` before `start`:
 | `--tune none` | `zerolatency` | x264 with B-frames and lookahead back, for a better picture at the same bitrate with a little more encoder delay and CPU; give the keeper the same in `KEEPER_ARGS` |
 | `--stall S` | 8 | seconds the encoder may refuse frames before it is replaced |
 | `--intro S` | 3 | seconds of the NANO STREAM card before the first clip |
-| `--cache-keep-h H` | 24 | on start, drop cached clips older than H hours and every half-written `.part` |
 | `--audio plughw:N,0` | silent | a mic on the renderer's own encoder, when it runs without a keeper |
 
-`nano-stream start` sets `--source`, `--url`, `--log` and `--daemon` itself, and `--cache` follows `NANOSTREAM_CACHE` ([Configuration](#configuration)).
+`nano-stream start` sets `--source`, `--url`, `--log` and `--daemon` itself.
 
 ## The MiNiFi bar
 
@@ -245,7 +244,6 @@ POST /plates        JPEG body → detections, plus "vehicles" each with "plates"
 | `NANOSTREAM_VENV` | the one the last install recorded, else `~/.nanostream/venv` | the venv `install.sh` uses or creates; a re-run or `--check` follows `~/.nanostream/env` |
 | `NANOSTREAM_PY` | the venv `install.sh` used | the python `nano-stream` runs the app with; `install.sh` records it in `~/.nanostream/env` |
 | `NANOSTREAM_RUN` | `/tmp` | pid files, logs and the keeper's socket |
-| `NANOSTREAM_CACHE` | `/tmp/nano-stream-cache` | where clips are downloaded before they play |
 | `HAILO_MODELS` | `~/hailo/models` | the HEFs |
 | `HAILO_INFER_URL` | `http://127.0.0.1:5911` | the daemon, as the renderer and keeper see it |
 | `HAILO_INFER_MIN_PLATE_PX` | `40` | plates narrower than this are reported `readable: false`, with no OCR. The daemon runs under systemd, so this and `HAILO_INFER_OCR_SURE` go in `~/.nanostream/hailo-infer.env`, then `systemctl --user restart hailo-infer` |
@@ -282,7 +280,7 @@ A walk of one 9.6-minute clip at 1 frame/s with the telemetry masked found 1,214
 - **X's ingest is `a.live.x.com`.** The older `va.pscp.tv` still accepts a publish and takes the bytes, and Media Studio never shows the source as receiving.
 - **`-rw_timeout` on the encoder's RTMP output kills the stream.** With it, this ffmpeg's writer stalls after about 40 s while x264 spins. The encoder is fed through a bounded queue instead; if it takes nothing for 8 s it is replaced.
 - **MediaMTX drops a publisher that is silent for 10 s,** and X drops a source after about 10 s. The renderer prefetches the next clip and holds the last frame through any gap; the keeper covers everything else.
-- **`python3 -m http.server` serves no byte ranges,** and an MP4's index can sit at its end, so each clip is downloaded whole before it opens. Only one download runs at a time: two on one link halved each other.
+- **A dashcam MP4 keeps its index at the end and has one keyframe, at 0 s.** `python3 -m http.server` serves no byte ranges, so no player can open such a clip off it; `mac/serve-clips.py` serves them, and the renderer reads the tail once and then the media front to back, never seeking inside a clip. Against an old server the renderer logs `the server answers no byte ranges` and skips the clip.
 - **Burned-in telemetry fools the detector.** Left in, the OCR reads `LATERAL` and `000 GS` as plates and the detector counts the G-force marker as a kite. `--mask-hud pdr` blacks those zones out of what inference sees.
 - **The bare Hailo-8 module runs hot** and throttles past 90 °C; the panel shows the die so a slowdown is easy to place.
 - **`renice -p <pid>` reaches one thread on Linux.** `agent-pin` renices every task of the agent and pins all of them with `taskset -a`.

@@ -22,7 +22,6 @@
 # Environment (all optional):
 #   NANOSTREAM_PY      the python with the app's packages     from ~/.nanostream/env, else ~/.nanostream/venv
 #   NANOSTREAM_RUN     pid files, logs, the keeper socket     /tmp
-#   NANOSTREAM_CACHE   where http clips are downloaded        /tmp/nano-stream-cache
 #   HAILO_INFER_URL    the Hailo daemon                       http://127.0.0.1:5911
 #   X_INGEST           X's RTMPS ingest                       rtmps://a.live.x.com:443/x
 #   X_STREAM_ENV       the file holding the X key             ~/.x-stream.env
@@ -40,7 +39,6 @@ HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 APP="$(cd "$HERE/../nanostream" && pwd)"
 PY="${NANOSTREAM_PY:-$HOME/.nanostream/venv/bin/python}"
 RUN="${NANOSTREAM_RUN:-/tmp}"
-export NANOSTREAM_CACHE="${NANOSTREAM_CACHE:-/tmp/nano-stream-cache}"
 HAILO="${HAILO_INFER_URL:-http://127.0.0.1:5911}"
 X_INGEST="${X_INGEST:-rtmps://a.live.x.com:443/x}"
 X_ENV="${X_STREAM_ENV:-$HOME/.x-stream.env}"
@@ -159,14 +157,13 @@ case "${1:-}" in
   next)
     CUR=$(grep -oiE "playing [^ ]+\.(mp4|mov|mkv|m4v|ts|avi)" "$LOG" 2>/dev/null | tail -1 | sed "s/^playing //")
     [ -n "$CUR" ] || { echo "nothing playing"; exit 1; }
-    # an http clip is logged by its url name; the cache file and --start-at use the decoded one
+    # an http clip is logged by its url name; --start-at uses the decoded one
     CUR=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]))' "$CUR")
     SRC=$(cat "$RUN/nano-stream.source" 2>/dev/null)
     URL=$(cat "$RUN/nano-stream.url" 2>/dev/null)
     [ -n "$SRC" ] || { echo "no source recorded"; exit 1; }
     ARGS=$(sed -E 's/--(start-at|skip) +[^ ]+//g' "$RUN/nano-stream.args" 2>/dev/null)
     "$0" stop >/dev/null
-    rm -f "${NANOSTREAM_CACHE:?}/$CUR"
     # start-at sorts >=, so the name plus a "~" lands on the clip after it
     if [ -n "$URL" ]; then NANO_STREAM_ARGS="$ARGS --start-at ${CUR}~" "$0" start "$SRC" "$URL"
     else NANO_STREAM_ARGS="$ARGS --start-at ${CUR}~" "$0" start "$SRC"; fi
