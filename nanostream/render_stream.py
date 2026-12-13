@@ -659,8 +659,12 @@ def main():
     ap.add_argument("--width", type=int, default=1280, help="stream width; 1280 = 720p")
     ap.add_argument("--fps", type=float, default=30.0, help="stream frame rate")
     ap.add_argument("--bitrate", default="3500k")
-    ap.add_argument("--preset", default="veryfast")
+    ap.add_argument("--preset", default="superfast",
+                    help="x264 preset; superfast is lighter on the CPU than veryfast, for a little picture quality")
     ap.add_argument("--tune", default="zerolatency", help="x264 tune; none drops it (B-frames and lookahead back)")
+    ap.add_argument("--infer-fps", type=float, default=12.0,
+                    help="the most inference passes a second (0 = as many as the CPU allows); every pass costs a "
+                         "JPEG here and a decode in the daemon, so a cap leaves the CPU to the encoder and the agent")
     ap.add_argument("--plates-every", type=int, default=None,
                     help="run the plate pass every Nth frame (default 10, or 30 while the MiNiFi bar is on: "
                          "the plate OCR and the agent share the CPU)")
@@ -770,11 +774,19 @@ def main():
             with lock:
                 item = state["latest"]
                 state["latest"] = None
-            if item is None:
+            if item is None or time.perf_counter() < state.get("next_pass", 0.0):
+                if item is not None:
+                    with lock:           # too soon: put it back unless a newer frame came
+                        if state["latest"] is None:
+                            state["latest"] = item
                 time.sleep(0.005)
                 continue
             jpg, path, n_frame = item
             t0 = time.perf_counter()
+            if a.infer_fps > 0:
+                # pace the passes: the next one starts no sooner than 1/infer_fps
+                # after this one began, whatever the daemon's answer time
+                state["next_pass"] = t0 + 1.0 / a.infer_fps
             try:
                 if a.plates_every and k % a.plates_every == 0:
                     res = post(f"{a.daemon}/plates?min_score={a.min_score}", jpg, 60)

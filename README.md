@@ -158,7 +158,8 @@ Renderer options go in `NANO_STREAM_ARGS` before `start`:
 | `--loop` | off | start over at the end of the list |
 | `--mask-hud pdr` | `pdr` | black out the burned-in telemetry before inference (the picture keeps it); `none` for clean footage |
 | `--width 1920 --bitrate 6000k` | 1280, 3500k | 1080p; give the keeper the same with `KEEPER_ARGS="--width 1920 --height 1080 --bitrate 6000k"` |
-| `--fps F`, `--preset P` | 30, `veryfast` | the stream's frame rate and x264 preset; give the keeper the same in `KEEPER_ARGS` |
+| `--fps F`, `--preset P` | 30, `superfast` | the stream's frame rate and x264 preset (the keeper's default is the same; `veryfast` costs more CPU for a little more picture quality); give the keeper the same in `KEEPER_ARGS` |
+| `--infer-fps F` | 12 | the most inference passes a second; each costs a JPEG and a daemon decode, so the cap leaves the CPU to the encoder and the MiNiFi agent. 0 runs as many as the CPU allows (about 26 on an idle box) |
 | `--min-score S` | 0.4 | the lowest box score asked of the daemon, on `/detect` and `/plates` |
 | `--plates-every N` | 10, or 30 with the bar | the plate pass on every Nth inference pass; the rest are detection only |
 | `--records <file>` | | also append one JSON record per plate pass to this file |

@@ -124,7 +124,7 @@ def main():
     ap.add_argument("--height", type=int, default=720)
     ap.add_argument("--fps", type=float, default=30.0)
     ap.add_argument("--bitrate", default="3500k")
-    ap.add_argument("--preset", default="veryfast")
+    ap.add_argument("--preset", default="superfast")
     ap.add_argument("--tune", default="zerolatency", help="x264 tune; none drops it (B-frames and lookahead back)")
     ap.add_argument("--audio", help="ALSA capture, e.g. plughw:2,0 (default: silent track)")
     ap.add_argument("--hold", type=float, default=1.5, help="seconds the last frame is held before the card")
