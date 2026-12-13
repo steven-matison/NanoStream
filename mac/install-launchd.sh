@@ -8,7 +8,7 @@
 #   bash mac/install-launchd.sh --uninstall                          stop and remove it
 #
 # The log is ~/Library/Logs/nanostream-clips.log. No sudo: it is a per-user LaunchAgent.
-# launchd runs a copy of serve-clips.sh from ~/Library/Application Support/NanoStream, not the
+# launchd runs a copy of serve-clips.sh (and the serve-clips.py it starts) from ~/Library/Application Support/NanoStream, not the
 # clone: macOS denies a launchd bash any script under ~/Documents, ~/Desktop or ~/Downloads
 # (exit 126, "Operation not permitted"), and a clone is often there.
 set -euo pipefail
@@ -24,7 +24,7 @@ DOMAIN="gui/$(id -u)"
 case "${1:-}" in
   --uninstall)
     launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
-    rm -f "$PLIST" "$APPDIR/serve-clips.sh"
+    rm -f "$PLIST" "$APPDIR/serve-clips.sh" "$APPDIR/serve-clips.py"
     rmdir "$APPDIR" 2>/dev/null || true
     echo "removed $LABEL"
     exit 0
@@ -47,6 +47,7 @@ xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/
 
 mkdir -p "$(dirname "$PLIST")" "$(dirname "$LOGF")" "$APPDIR"
 install -m 755 "$HERE/serve-clips.sh" "$APPDIR/serve-clips.sh"
+install -m 644 "$HERE/serve-clips.py" "$APPDIR/serve-clips.py"
 cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

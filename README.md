@@ -84,7 +84,7 @@ The detector has no object ids, so the band's totals come from a light tracker t
 ```mermaid
 flowchart LR
     subgraph mac["MacBook"]
-        S["serve-clips.sh<br/>python3 http.server :8787<br/>launchd + caffeinate"]
+        S["serve-clips.sh<br/>serve-clips.py :8787, byte ranges<br/>launchd + caffeinate"]
     end
 
     subgraph jetson["Jetson Orin Nano + Hailo-8"]
@@ -202,7 +202,7 @@ Six cores do not hold the stream, the agent and a desktop browser at once. Keep 
 
 ## The Mac source
 
-`mac/serve-clips.sh <folder> [port]` is `python3 -m http.server` on the folder, bound to every interface. `mac/install-launchd.sh` runs it as a per-user LaunchAgent: it starts at login, waits for the drive if it is not mounted yet, restarts the server if it dies, and holds off idle sleep with `caffeinate -i` while it serves.
+`mac/serve-clips.sh <folder> [port]` runs `mac/serve-clips.py` on the folder, bound to every interface: `http.server`'s listing plus byte ranges (`206 Partial Content`), standard library only, Python 3.7 or later. A dashcam MP4 keeps its index at the end of the file, so a player reads the tail before the head, and ranges let it do that over the network. `mac/install-launchd.sh` runs it as a per-user LaunchAgent: it starts at login, waits for the drive if it is not mounted yet, restarts the server if it dies, and holds off idle sleep with `caffeinate -i` while it serves.
 
 **Keep the lid open.** Closing it sleeps the Mac even on AC power with `caffeinate` running (`pmset -g log`: `Entering Sleep state due to 'Clamshell Sleep'`), and the Jetson's next fetch fails until the lid opens.
 
