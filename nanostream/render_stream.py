@@ -39,7 +39,9 @@ counts after 3 passes), with the clock and the clip on the right.
 
 The MiNiFi bar (minifi_bar.py) runs along the bottom, under the G and
 RPM meters, and draws the agent's own per-frame JSONs (--minifi-meta) for the
-clip and second on screen. --no-minifi turns it off.
+clip and second on screen. The agent gets its frames from sampler.py, a second
+reader --minifi-lead seconds ahead of the picture that writes one masked JPEG
+per 1/--minifi-fps seconds into --minifi-frames on tmpfs. --no-minifi turns it off.
 
 Writes: --log, and the agent's JPEGs under --minifi-out that were written
 during this run (pruned after --out-keep-min). No clip is written to disk.
@@ -69,6 +71,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from clip_reader import ClipReader, probe  # noqa: E402
+from sampler import Sampler  # noqa: E402
 from dashcam_walker import list_videos, mask_hud, HUD_MASKS  # noqa: E402
 try:
     # the MiNiFi C++ bar, minifi_bar.py beside this file
@@ -677,7 +680,15 @@ def main():
                     help="the cores the agent is held to while a clip plays (it gets every core while the picture "
                          "waits on its scores); none leaves the agent where it is")
     ap.add_argument("--minifi-nice", type=int, default=15, help="the lowest priority the agent's threads run at")
-    ap.add_argument("--minifi-fps", type=float, default=0.25, help="the agent flow's sampling rate, frames per second")
+    ap.add_argument("--minifi-fps", type=float, default=0.25,
+                    help="frames a second handed to the agent: one every 1/F seconds of picture")
+    ap.add_argument("--minifi-frames", default="/dev/shm/minifi-detect/frames",
+                    help="the agent's GetFile folder, on tmpfs; the sampler writes one masked JPEG per step into it")
+    ap.add_argument("--minifi-lead", type=float, default=20.0,
+                    help="seconds ahead of the picture the sampler hands frames to the agent")
+    ap.add_argument("--minifi-window", type=int, default=6,
+                    help="the most frames waiting for the agent; past it the oldest is dropped, so the agent "
+                         "works near the picture and never on a backlog")
     ap.add_argument("--minifi-sync", type=float, default=0.0,
                     help="before a clip plays, hold on the card until the agent has scored this share of its "
                          "frames (0, the default, never waits: the picture plays and the bar catches up)")
@@ -696,7 +707,7 @@ def main():
             print(line, flush=True)
 
     ff = ffmpeg_exe()
-    mfeed = mbar = None
+    mfeed = mbar = sampler = None
     if not a.no_minifi:
         if MiniFiFeed is None:
             log("minifi_bar.py not found beside render_stream.py; no MiNiFi bar")
@@ -704,6 +715,10 @@ def main():
             mfeed = MiniFiFeed(a.minifi_meta, a.minifi_clips, log, keep_links=2,
                                out_dir=a.minifi_out, out_keep_min=a.out_keep_min)
             mbar = MiniFiBar(mfeed)
+            sampler = Sampler(a.minifi_frames, log, fps=a.minifi_fps, lead=a.minifi_lead,
+                              window=a.minifi_window, zones=HUD_MASKS[a.mask_hud])
+            log(f"minifi: frames {a.minifi_lead:.0f} s ahead of the picture, one every "
+                f"{1 / a.minifi_fps:.0f} s, into {a.minifi_frames} (at most {a.minifi_window})")
             log(f"minifi bar: clips -> {a.minifi_clips}, JSONs <- {a.minifi_meta}")
     all_cores = sorted(os.sched_getaffinity(0))
     play_cores = None
@@ -1047,6 +1062,8 @@ def main():
                 metrics_panel(frame, sysstats.v, sysstats.hist, rates)
                 if mbar is not None:
                     mbar.draw(frame, stem, n / src_fps, duration)
+                if sampler is not None:
+                    sampler.follow(pending, i, n / src_fps, duration)
                 enc["last"] = frame
                 emit(frame, hud)
                 n += 1
@@ -1066,6 +1083,8 @@ def main():
         if not a.loop:
             break
     state["stop"] = True
+    if sampler is not None:
+        sampler.stop()
     if enc["e"] is not None:
         enc["e"].close()
     log(f"done: {stats['n']} frames, {state['passes']} inference passes, {state['errors']} daemon errors")

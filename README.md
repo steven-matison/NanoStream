@@ -166,7 +166,10 @@ Renderer options go in `NANO_STREAM_ARGS` before `start`:
 | `--no-minifi` | bar on | no MiNiFi bar and no clips handed to the agent |
 | `--preopen S` | 10 | seconds before a clip ends that the next one is opened off the server, so the cut is immediate |
 | `--open-retries N` | 4 | tries at opening a clip before it is skipped; a 404 skips it at once |
-| `--minifi-fps F` | 0.25 | the agent flow's Frames Per Second. The sync hold counts the frames a clip should have by it, so keep it equal to the flow's ([The MiNiFi bar](#the-minifi-bar)) |
+| `--minifi-fps F` | 0.25 | frames a second handed to the agent: one every 1/F seconds of picture |
+| `--minifi-frames DIR` | `/dev/shm/minifi-detect/frames` | the agent's GetFile folder, on tmpfs; the sampler writes one masked JPEG per step, `<clip>@<t_s>@<frame>.jpg` |
+| `--minifi-lead S` | 20 | seconds ahead of the picture the sampler hands frames to the agent |
+| `--minifi-window N` | 6 | the most frames waiting for the agent; past it the oldest is dropped, so the agent works near the picture and never on a backlog |
 | `--minifi-cores 4,5` | 4,5 | cores the agent is held to while a clip plays. It gets every core while the picture waits on its scores. `none` leaves it alone. Re-applied every 2 s |
 | `--minifi-nice N` | 15 | lowest priority the agent's threads run at. The renderer only raises it |
 | `--minifi-sync S`, `--minifi-wait T` | 0, 900 | 0 never holds the picture for the agent; S above 0 holds a clip on the card until the agent has scored S of it, for T seconds at most |
