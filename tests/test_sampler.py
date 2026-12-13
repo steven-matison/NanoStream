@@ -42,9 +42,9 @@ def clips(tmp_path):
 
 def test_names_round_trip():
     n = frame_name("250120_131206_00012_", 124.0, 3785)
-    assert n == "250120_131206_00012_@0124.00@3785.jpg"
+    assert n == "250120_131206_00012_~0124.00~3785.jpg"
     assert parse_name(n) == ("250120_131206_00012_", 124.0, 3785)
-    assert parse_name("/dev/shm/x/a@b@0003.50@12.jpg") == ("a@b", 3.5, 12)
+    assert parse_name("/dev/shm/x/a~b~0003.50~12.jpg") == ("a~b", 3.5, 12)
 
 
 def test_one_frame_per_step_masked_and_named(tmp_path, clips):
@@ -105,8 +105,8 @@ def test_it_crosses_into_the_next_clip_ahead_of_the_picture(tmp_path, clips):
 def test_stale_frames_from_an_earlier_run_are_cleared(tmp_path):
     out = tmp_path / "frames"
     out.mkdir()
-    (out / "old@0001.00@1.jpg").write_bytes(b"x")
-    (out / "old@0002.00@2.jpg.part").write_bytes(b"x")
+    (out / "old~0001.00~1.jpg").write_bytes(b"x")
+    (out / "old~0002.00~2.jpg.part").write_bytes(b"x")
     s = Sampler(str(out), print)
     s.stop()
     assert os.listdir(out) == []

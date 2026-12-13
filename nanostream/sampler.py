@@ -5,7 +5,7 @@ The sampler is a second reader on the same clip list as the renderer. It runs
 1/--minifi-fps seconds (4), blacks out the dashcam's burned-in readout with
 mask_hud, and writes it as a JPEG into the agent's frames folder on tmpfs:
 
-    <clip>@<t_s>@<frame>.jpg        e.g. 250120_131206_00012_@0124.00@3785.jpg
+    <clip>~<t_s>~<frame>.jpg        e.g. 250120_131206_00012_~0124.00~3785.jpg
 
 The agent's GetFile takes each one and deletes it, and its UpdateAttribute
 reads video.clip, video.t_s and video.frame back out of the name. Each file is
@@ -38,7 +38,7 @@ FAR = 1e9
 
 
 def frame_name(stem, t, n):
-    return f"{stem}@{t:07.2f}@{n}.jpg"
+    return f"{stem}~{t:07.2f}~{n}.jpg"
 
 
 def parse_name(name):
@@ -46,7 +46,7 @@ def parse_name(name):
     base = os.path.basename(name)
     if base.endswith(".jpg"):
         base = base[:-4]
-    clip, t, n = base.rsplit("@", 2)
+    clip, t, n = base.rsplit("~", 2)
     return clip, float(t), int(n)
 
 

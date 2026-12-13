@@ -167,7 +167,7 @@ Renderer options go in `NANO_STREAM_ARGS` before `start`:
 | `--preopen S` | 10 | seconds before a clip ends that the next one is opened off the server, so the cut is immediate |
 | `--open-retries N` | 4 | tries at opening a clip before it is skipped; a 404 skips it at once |
 | `--minifi-fps F` | 0.25 | frames a second handed to the agent: one every 1/F seconds of picture |
-| `--minifi-frames DIR` | `/dev/shm/minifi-detect/frames` | the agent's GetFile folder, on tmpfs; the sampler writes one masked JPEG per step, `<clip>@<t_s>@<frame>.jpg` |
+| `--minifi-frames DIR` | `/dev/shm/minifi-detect/frames` | the agent's GetFile folder, on tmpfs; the sampler writes one masked JPEG per step, `<clip>~<t_s>~<frame>.jpg` |
 | `--minifi-lead S` | 20 | seconds ahead of the picture the sampler hands frames to the agent |
 | `--minifi-window N` | 6 | the most frames waiting for the agent; past it the oldest is dropped, so the agent works near the picture and never on a backlog |
 | `--minifi-cores 4,5` | 4,5 | cores the agent is held to, so it never takes the stream's. `none` leaves it alone. Re-applied every 2 s |
@@ -183,11 +183,11 @@ Renderer options go in `NANO_STREAM_ARGS` before `start`:
 
 ## The MiNiFi bar
 
-The bar needs a MiNiFi C++ 2.26.09 agent on the same Jetson running the frames flow from [MiNiFi-C-Object-Detection](https://github.com/cldr-steven-matison/MiNiFi-C-Object-Detection) (`python3 flow/build_flow.py --frames /dev/shm/minifi-detect`). The two meet at three folders under `/dev/shm/minifi-detect/`, on tmpfs, so nothing of it touches the Jetson's disk:
+The bar needs a MiNiFi C++ 2.26.09 agent on the same Jetson running the frames flow from [MiNiFi-C-Object-Detection](https://github.com/cldr-steven-matison/MiNiFi-C-Object-Detection) (`python3 flow/build_flow.py --version v3 --work /dev/shm/minifi-detect`, its branch `issue-589-stream`). The two meet at three folders under `/dev/shm/minifi-detect/`, on tmpfs, so nothing of it touches the Jetson's disk:
 
 | Folder | Who writes | What happens |
 |---|---|---|
-| `frames/` | NanoStream's sampler | one JPEG every 4 s of picture, 20 s ahead of it, the dashcam readout masked, named `<clip>@<t_s>@<frame>.jpg`; the agent's GetFile takes each one and deletes it |
+| `frames/` | NanoStream's sampler | one JPEG every 4 s of picture, 20 s ahead of it, the dashcam readout masked, named `<clip>~<t_s>~<frame>.jpg`; the agent's GetFile takes each one and deletes it |
 | `meta/` | the agent | one JSON per frame with `video.clip`, `video.t_s`, `detections` (COCO class ids) and `scene` (Places365 top 3); the bar matches them to the clip and second on screen |
 | `out/` | the agent | the agent's annotated JPEGs; NanoStream prunes the ones written during its run after 20 min |
 

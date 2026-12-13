@@ -92,7 +92,7 @@ def test_place_holds_every_thread(tmp_path):
 
 def scored(feed, meta, clip, t, n=1):
     d = {"video.clip": clip, "video.t_s": str(t), "detections": "[]", "scene": "[]"}
-    (meta / f"{clip}@{t:07.2f}@{n}.json").write_text(json.dumps(d))
+    (meta / f"{clip}~{t:07.2f}~{n}.json").write_text(json.dumps(d))
     feed.dir_mtime = None
     feed.last_walk = 0
     feed._scan()
@@ -123,7 +123,7 @@ def test_an_agent_that_takes_nothing_reads_down(tmp_path, monkeypatch):
     monkeypatch.setattr(MiniFiFeed, "_agent_pid", lambda self: os.getpid())
     monkeypatch.setattr(MiniFiFeed, "_run", lambda self: None)
     feed, meta, frames, _ = make_feed(tmp_path)
-    old = frames / "c1@0004.00@120.jpg"
+    old = frames / "c1~0004.00~120.jpg"
     old.write_bytes(b"x")
     t = time.time() - 60
     os.utime(old, (t, t))
