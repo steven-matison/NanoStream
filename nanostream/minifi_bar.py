@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """The MiNiFi bar along the bottom of the Nano Stream picture.
 
-The MiNiFi C++ agent scores the same clips the stream
-plays: the renderer hands each downloaded clip to the agent's ListFile folder
-(--minifi-clips, a hard link, so the bytes are not copied), the agent runs
-ExtractVideoFrames -> ClassifyImage (Places365) -> DetectObject (yolov8s on
-Tract, the CPU) and writes one JSON per sampled frame into --minifi-meta. This
-module reads those JSONs and draws, under the G and RPM meters:
+The MiNiFi C++ agent scores the same clips the stream plays, from single
+frames: sampler.py writes one masked JPEG every 4 s of picture, 20 s ahead of
+it, into the agent's GetFile folder on tmpfs (--minifi-frames), and the agent
+runs ClassifyImage (Places365) -> DetectObject (yolov8s on Tract, the CPU) and
+writes one JSON per frame into --minifi-meta. This module reads those JSONs
+and draws, under the G and RPM meters:
 
   left    MiNiFi Object Detection (CPU): images scored, s per image, the
           agent's CPU and RSS from /proc, a pulse on every new JSON
@@ -18,27 +18,16 @@ module reads those JSONs and draws, under the G and RPM meters:
 
 Matching is by clip (video.clip, the file stem) and video.t_s against the
 playhead, so the bar shows the agent's own result for the second on screen.
-The renderer keeps two clips ahead (--lookahead) and hands each one to the
-agent as its download finishes. The picture never waits for the agent: the
-bar's state chip says where it is and it catches up. --minifi-sync 0.9 brings
-back the hold on the card until the agent has scored most of a clip.
+The picture never waits for the agent; the bar's state chip says where it is:
+IN SYNC, BEHIND <n>s, QUEUED or AGENT DOWN.
 
-Disk (the Nano's eMMC is the only disk): a hard link shares the cache file's
-blocks, and the agent reads a clip only while ExtractVideoFrames walks it
-(about 31 s for a 9.6 min clip, while the clip before it is still on screen).
-A link is removed when its clip finishes playing (release), right before the
-renderer deletes its cache copy, so a link never holds blocks of its own. The agent's
-annotated JPEGs (--minifi-out, about 20 MB a clip) written during this run are
-pruned past --out-keep-min; files from before the run are never touched.
-
-Nothing here writes outside --minifi-clips and --minifi-out, and there it only
-removes what it made itself or what the agent wrote during this run.
+Nothing here writes anywhere but --minifi-out, and there it only removes the
+agent's annotated JPEGs written during this run, past --out-keep-min.
 """
 
 import bisect
 import json
 import os
-import shutil
 import threading
 import time
 
@@ -135,12 +124,14 @@ class Clip:
 
 class MiniFiFeed:
     """The agent's side, read on its own thread: new JSONs in --minifi-meta
-    (indexed by clip), the agent process in /proc, and the links handed to its
-    ListFile folder."""
+    (indexed by clip), the agent process in /proc, and whether frames are
+    waiting for it in --minifi-frames."""
 
-    def __init__(self, meta_dir, clips_dir, log, keep_links=3, out_dir=None, out_keep_min=20):
-        self.meta_dir, self.clips_dir, self.log = meta_dir, clips_dir, log
-        self.keep_links = keep_links
+    STALL_S = 30            # frames waiting and no JSON for this long: the agent is not working
+
+    def __init__(self, meta_dir, log, out_dir=None, out_keep_min=20, frames_dir=None):
+        self.meta_dir, self.log = meta_dir, log
+        self.frames_dir = frames_dir
         self.out_dir, self.out_keep_s = out_dir, out_keep_min * 60
         self.lock = threading.Lock()
         self.clips = {}
@@ -152,124 +143,26 @@ class MiniFiFeed:
         self.arrivals = []         # their mtimes, for s per image
         self.last_arrival = 0.0
         self.latest_clip = None    # the clip the agent wrote last
-        self.latest_rec = None     # and its newest record, shown while this clip has none
-        self.agent = {"pid": None, "cpu_pct": None, "rss_mb": None, "hist": []}
+        self.latest_rec = None     # and its newest record
+        self.agent = {"pid": None, "cpu_pct": None, "rss_mb": None, "hist": [], "stalled": False}
         self._cpu = None
-        self.links = []            # links made here, oldest first
-        self._lk = threading.RLock()   # feed runs on the fetch thread, release on the main one
-        self.fed = set()
         self.ncpu = os.cpu_count() or 1
         self.placement = None      # (cores, nice) the agent's threads are held to, or None to leave it alone
-        self.manifest = os.path.join(clips_dir, ".nanostream-links") if clips_dir else None
-        self._prune_orphans()
-        # read here, not on the thread: its first pass walks all of meta/ first, and a
-        # clip that is ready before that walk ends must still wait on a running agent
+        for d in (meta_dir, out_dir):
+            if d:
+                os.makedirs(d, exist_ok=True)
         self.agent["pid"] = self._agent_pid()
         threading.Thread(target=self._run, daemon=True).start()
 
-    # --- the links this app made, across runs ---
-    def _manifest_names(self):
+    def _frames_waiting(self):
+        """The oldest frame still waiting for the agent, as an age in seconds, or None."""
+        if not self.frames_dir:
+            return None
         try:
-            return [n for n in open(self.manifest).read().split("\n") if n]
+            ages = [time.time() - e.stat().st_mtime for e in os.scandir(self.frames_dir) if e.name.endswith(".jpg")]
         except OSError:
-            return []
-
-    def _write_manifest(self):
-        if not self.manifest:
-            return
-        try:
-            os.makedirs(self.clips_dir, exist_ok=True)
-            with open(self.manifest + ".tmp", "w") as f:
-                f.write("".join(os.path.basename(p) + "\n" for p in self.links))
-            os.replace(self.manifest + ".tmp", self.manifest)
-        except OSError as e:
-            self.log(f"minifi: cannot write {self.manifest}: {e}")
-
-    def _prune_orphans(self):
-        """A link from an earlier run whose cache copy is gone holds the clip's
-        blocks on its own (link count 1): remove it. Only names this app wrote
-        to the manifest are touched, never a clip someone put there by hand."""
-        if not self.manifest:
-            return
-        gone = 0
-        for name in self._manifest_names():
-            dst = os.path.join(self.clips_dir, name)
-            try:
-                if os.stat(dst).st_nlink == 1:
-                    os.remove(dst)
-                    gone += 1
-                else:
-                    self.links.append(dst)      # still shared with the cache: ours to release later
-            except OSError:
-                pass
-        self._write_manifest()
-        if gone:
-            self.log(f"minifi: removed {gone} orphaned link(s) from {self.clips_dir}")
-
-    # --- the feed: a downloaded clip into the agent's ListFile folder ---
-    def feed(self, local):
-        """Link a clip into the ListFile folder. A hard link when the clip is on
-        the same filesystem (the http cache under /tmp), else a copy: ListFile
-        lists by modification time, and a symlink to an old file on a mount
-        would carry the recording's old mtime and never be listed."""
-        if not self.clips_dir or not local or not os.path.isfile(local):
-            return
-        with self._lk:
-            self._feed(local)
-
-    def _feed(self, local):
-        name = os.path.basename(local)
-        if name in self.fed:
-            return
-        self.fed.add(name)
-        dst = os.path.join(self.clips_dir, name)
-        if os.path.exists(dst):
-            try:
-                same = os.path.samefile(local, dst)
-            except OSError:
-                same = False
-            if same and dst not in self.links:
-                self.links.append(dst)          # left by a restart: adopt it, so it is released after play
-                self._write_manifest()
-            self.log(f"minifi: {name} is already in {self.clips_dir}")
-            return
-        try:
-            os.makedirs(self.clips_dir, exist_ok=True)
-            try:
-                os.link(local, dst)
-                how = "linked"
-            except OSError:
-                shutil.copyfile(local, dst + ".part")
-                os.replace(dst + ".part", dst)
-                how = "copied"
-            self.links.append(dst)
-            self._write_manifest()
-            self.log(f"minifi: {how} {name} into {self.clips_dir}")
-        except OSError as e:
-            self.log(f"minifi: cannot hand {name} to the agent: {e}")
-            return
-        while len(self.links) > self.keep_links:
-            old = self.links.pop(0)
-            try:
-                os.remove(old)
-                self.log(f"minifi: removed {os.path.basename(old)} from {self.clips_dir}")
-            except OSError:
-                pass
-        self._write_manifest()
-
-    def release(self, local):
-        """The clip has played: drop its link (the agent read it a clip ago)."""
-        dst = os.path.join(self.clips_dir or "", os.path.basename(local or ""))
-        with self._lk:
-            if dst not in self.links:
-                return
-            self.links.remove(dst)
-            try:
-                os.remove(dst)
-                self.log(f"minifi: released {os.path.basename(dst)} from {self.clips_dir}")
-            except OSError:
-                pass
-            self._write_manifest()
+            return None
+        return max(ages) if ages else None
 
     # --- the reader ---
     def _agent_pid(self):
@@ -292,6 +185,9 @@ class MiniFiFeed:
         pid = self._agent_pid()
         a = self.agent
         a["pid"] = pid
+        waiting = self._frames_waiting()
+        quiet = time.time() - max(self.last_arrival, self.t_start)
+        a["stalled"] = bool(pid) and waiting is not None and waiting > self.STALL_S and quiet > self.STALL_S
         if not pid:
             a["cpu_pct"] = a["rss_mb"] = None
             return
@@ -386,9 +282,8 @@ class MiniFiFeed:
     # --- where the agent runs ---
     def place(self, cores, nice=15):
         """Hold every thread of the agent to these cores, at no less than this
-        nice. The renderer gives it every core while the picture waits on its
-        scores, and the stream's spare cores while a clip plays: a decode burst
-        on all six cores starves the renderer. Re-applied every 2 s, so threads
+        nice: the stream's spare cores, since a burst on all six cores
+        starves the renderer. Re-applied every 2 s, so threads
         the agent starts later are held too. nice only ever goes up, which needs
         no privilege."""
         self.placement = (set(cores), nice)
@@ -443,12 +338,8 @@ class MiniFiFeed:
         with self.lock:
             c = self.clips.get(clip)
             rec, i, cum = c.at(t) if c else (None, -1, [0] * len(SLOTS))
-            other = False
-            if rec is None and self.latest_rec is not None:
-                # no frame of this clip scored yet: what the agent scored last, labelled
-                rec, other = self.latest_rec, True
             return {"rec": rec, "idx": i, "cum": cum, "ticks": list(c.ts) if c else [],
-                    "ahead": None if rec is None or other else rec["t"] - t, "other": other,
+                    "ahead": None if rec is None else rec["t"] - t, "other": False,
                     "session": self.session, "latest_clip": self.latest_clip,
                     "pulse": time.time() - self.last_arrival}
 
@@ -458,8 +349,9 @@ class MiniFiBar:
     only when what it shows changes (about 10 times a second at most); every
     frame gets the cached bar copied in plus the playhead."""
 
-    def __init__(self, feed):
+    def __init__(self, feed, sync_s=5.0):
         self.feed = feed
+        self.sync_s = sync_s       # a score this close behind the second on screen is IN SYNC (the step plus 1 s)
         self.cache = None
         self.key = None
         self.flash = {}            # slot -> time its count last changed
@@ -618,16 +510,12 @@ class MiniFiBar:
         return img
 
     def _state(self, v, a, clip, t):
-        if a["pid"] is None:
+        if a["pid"] is None or a.get("stalled"):
             return "AGENT DOWN", RED
         rec = v["rec"]
         if rec is None:
-            return "QUEUED", AMBER
-        if v["other"]:                  # this clip has nothing scored: the agent's latest, from another clip
-            return ("PREV CLIP" if rec["clip"] < clip else "NEXT CLIP"), AMBER
-        if v["ahead"] is not None and v["ahead"] > 0.05:
-            return f"AHEAD {v['ahead']:.0f}s", CYAN
-        lag = t - rec["t"]
-        if lag > 15:
+            return "QUEUED", AMBER           # this clip's frames are with the agent, none scored yet
+        lag = t - rec["t"]                   # rec is the newest score at or behind the playhead
+        if lag > self.sync_s:
             return f"BEHIND {lag:.0f}s", AMBER
         return "IN SYNC", NANO_GREEN

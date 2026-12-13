@@ -31,41 +31,11 @@ def test_slot_of():
 
 
 def make_feed(tmp_path):
-    meta, clips = tmp_path / "meta", tmp_path / "clips"
+    meta, frames = tmp_path / "meta", tmp_path / "frames"
     meta.mkdir()
+    frames.mkdir()
     logs = []
-    return MiniFiFeed(str(meta), str(clips), logs.append), meta, clips, logs
-
-
-def test_feed_links_and_releases(tmp_path):
-    cache = tmp_path / "cache"
-    cache.mkdir()
-    clip = cache / "c1.mp4"
-    clip.write_bytes(b"v" * 100)
-    feed, _, clips, _ = make_feed(tmp_path)
-    feed.feed(str(clip))
-    linked = clips / "c1.mp4"
-    assert linked.exists() and os.path.samefile(clip, linked)
-    assert (clips / ".nanostream-links").read_text() == "c1.mp4\n"
-    feed.release(str(clip))
-    assert not linked.exists()
-    assert (clips / ".nanostream-links").read_text() == ""
-
-
-def test_orphans_from_an_earlier_run(tmp_path):
-    clips = tmp_path / "clips"
-    clips.mkdir()
-    cache = tmp_path / "cache"
-    cache.mkdir()
-    (clips / "orphan.mp4").write_bytes(b"o")            # its cache copy is gone: link count 1
-    (cache / "kept.mp4").write_bytes(b"k")
-    os.link(cache / "kept.mp4", clips / "kept.mp4")     # still shared with the cache
-    (clips / "mine.mp4").write_bytes(b"m")              # put there by hand, not in the manifest
-    (clips / ".nanostream-links").write_text("orphan.mp4\nkept.mp4\n")
-    feed, _, _, logs = make_feed(tmp_path)
-    assert sorted(p.name for p in clips.iterdir()) == [".nanostream-links", "kept.mp4", "mine.mp4"]
-    assert str(clips / "kept.mp4") in feed.links       # adopted, so it is released after play
-    assert any("orphaned" in m for m in logs)
+    return MiniFiFeed(str(meta), logs.append, frames_dir=str(frames)), meta, frames, logs
 
 
 def test_scan_and_draw(tmp_path):
@@ -118,3 +88,49 @@ def test_place_holds_every_thread(tmp_path):
         assert all(os.getpriority(os.PRIO_PROCESS, t) >= 10 for t in tids)
     finally:
         p.kill()
+
+
+def scored(feed, meta, clip, t, n=1):
+    d = {"video.clip": clip, "video.t_s": str(t), "detections": "[]", "scene": "[]"}
+    (meta / f"{clip}@{t:07.2f}@{n}.json").write_text(json.dumps(d))
+    feed.dir_mtime = None
+    feed.last_walk = 0
+    feed._scan()
+
+
+def chip(feed, clip, t):
+    bar = MiniFiBar(feed, sync_s=5.0)
+    return bar._state(feed.view(clip, t), feed.agent, clip, t)[0]
+
+
+def test_the_four_states(tmp_path, monkeypatch):
+    monkeypatch.setattr(MiniFiFeed, "_agent_pid", lambda self: 4242)
+    monkeypatch.setattr(MiniFiFeed, "_run", lambda self: None)
+    feed, meta, frames, _ = make_feed(tmp_path)
+    assert chip(feed, "c1", 10.0) == "QUEUED"              # nothing of this clip scored yet
+    scored(feed, meta, "c1", 8.0)
+    scored(feed, meta, "c1", 28.0, 2)                      # scored ahead of the picture: not counted yet
+    assert chip(feed, "c1", 10.0) == "IN SYNC"             # 2 s behind
+    assert chip(feed, "c1", 13.0) == "IN SYNC"             # 5 s: the step and a second
+    assert chip(feed, "c1", 20.0) == "BEHIND 12s"
+    assert chip(feed, "c1", 29.0) == "IN SYNC"
+    assert chip(feed, "c2", 1.0) == "QUEUED"               # the next clip, nothing scored
+    feed.agent["pid"] = None
+    assert chip(feed, "c1", 10.0) == "AGENT DOWN"
+
+
+def test_an_agent_that_takes_nothing_reads_down(tmp_path, monkeypatch):
+    monkeypatch.setattr(MiniFiFeed, "_agent_pid", lambda self: os.getpid())
+    monkeypatch.setattr(MiniFiFeed, "_run", lambda self: None)
+    feed, meta, frames, _ = make_feed(tmp_path)
+    old = frames / "c1@0004.00@120.jpg"
+    old.write_bytes(b"x")
+    t = time.time() - 60
+    os.utime(old, (t, t))
+    feed.t_start = time.time() - 60
+    feed._agent_stats()
+    assert feed.agent["stalled"]
+    assert chip(feed, "c1", 10.0) == "AGENT DOWN"
+    old.unlink()                                           # it took the frame: working again
+    feed._agent_stats()
+    assert not feed.agent["stalled"]

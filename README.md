@@ -170,10 +170,9 @@ Renderer options go in `NANO_STREAM_ARGS` before `start`:
 | `--minifi-frames DIR` | `/dev/shm/minifi-detect/frames` | the agent's GetFile folder, on tmpfs; the sampler writes one masked JPEG per step, `<clip>@<t_s>@<frame>.jpg` |
 | `--minifi-lead S` | 20 | seconds ahead of the picture the sampler hands frames to the agent |
 | `--minifi-window N` | 6 | the most frames waiting for the agent; past it the oldest is dropped, so the agent works near the picture and never on a backlog |
-| `--minifi-cores 4,5` | 4,5 | cores the agent is held to while a clip plays. It gets every core while the picture waits on its scores. `none` leaves it alone. Re-applied every 2 s |
+| `--minifi-cores 4,5` | 4,5 | cores the agent is held to, so it never takes the stream's. `none` leaves it alone. Re-applied every 2 s |
 | `--minifi-nice N` | 15 | lowest priority the agent's threads run at. The renderer only raises it |
-| `--minifi-sync S`, `--minifi-wait T` | 0, 900 | 0 never holds the picture for the agent; S above 0 holds a clip on the card until the agent has scored S of it, for T seconds at most |
-| `--minifi-clips`, `--minifi-meta`, `--minifi-out` | `/tmp/minifi-detect/` `clips`, `meta`, `out` | the agent's three folders, for a flow built with another work folder |
+| `--minifi-meta`, `--minifi-out` | `/dev/shm/minifi-detect/` `meta`, `out` | where the agent writes its JSONs and annotated JPEGs, for a flow built with another work folder |
 | `--out-keep-min M` | 20 | minutes an annotated JPEG the agent wrote during this run is kept; 0 keeps all |
 | `--tune none` | `zerolatency` | x264 with B-frames and lookahead back, for a better picture at the same bitrate with a little more encoder delay and CPU; give the keeper the same in `KEEPER_ARGS` |
 | `--stall S` | 8 | seconds the encoder may refuse frames before it is replaced |
@@ -184,23 +183,28 @@ Renderer options go in `NANO_STREAM_ARGS` before `start`:
 
 ## The MiNiFi bar
 
-The bar needs a MiNiFi C++ 2.26.09 agent on the same Jetson running the flow from [MiNiFi-C-Object-Detection](https://github.com/cldr-steven-matison/MiNiFi-C-Object-Detection) at `--fps 0.25`. The two meet at three folders under `/tmp/minifi-detect/`:
+The bar needs a MiNiFi C++ 2.26.09 agent on the same Jetson running the frames flow from [MiNiFi-C-Object-Detection](https://github.com/cldr-steven-matison/MiNiFi-C-Object-Detection) (`python3 flow/build_flow.py --frames /dev/shm/minifi-detect`). The two meet at three folders under `/dev/shm/minifi-detect/`, on tmpfs, so nothing of it touches the Jetson's disk:
 
 | Folder | Who writes | What happens |
 |---|---|---|
-| `clips/` | NanoStream | each downloaded clip is hard-linked in (no copy), the agent's ListFile picks it up, and the link is released when the clip has played |
-| `meta/` | the agent | one JSON per sampled frame with `video.clip`, `video.t_s`, `detections` (COCO class ids) and `scene` (Places365 top 3); the bar matches them to the clip and second on screen |
+| `frames/` | NanoStream's sampler | one JPEG every 4 s of picture, 20 s ahead of it, the dashcam readout masked, named `<clip>@<t_s>@<frame>.jpg`; the agent's GetFile takes each one and deletes it |
+| `meta/` | the agent | one JSON per frame with `video.clip`, `video.t_s`, `detections` (COCO class ids) and `scene` (Places365 top 3); the bar matches them to the clip and second on screen |
 | `out/` | the agent | the agent's annotated JPEGs; NanoStream prunes the ones written during its run after 20 min |
 
-The renderer keeps two clips ahead of the one playing (`--lookahead 2`). Downloads run one at a time, and each clip is handed to the agent as soon as its download finishes, so the agent is scoring the next clips while one plays. At 0.25 fps a 10-minute clip is 150 frames, and the agent scores about 1.8 s per frame beside the stream.
+The sampler is a second reader on the renderer's clip list, `--minifi-lead` seconds (20) ahead of the picture. A dashcam clip has one keyframe, so it decodes every frame (about a quarter of a core) and keeps one per `1/--minifi-fps` seconds. It crosses into the next clip 20 s before the picture does, so a clip's first frames are scored before it plays. `frames/` holds at most `--minifi-window` frames (6, a 24 s span): when the agent is behind or down, the oldest waiting frame is dropped before a new one is written, so the agent always works near the picture and never on a backlog.
 
-The picture never waits for the agent. A clip plays when it is in hand, and the bar's state chip says how far behind the agent is until it catches up. `--minifi-sync 0.9` brings back the hold: before every clip plays the renderer checks that the agent has scored 90 % of it, and if not it holds on the card ("MiNiFi is scoring the next clip", with a frame count) until it has, or for `--minifi-wait` seconds at most (900). On the first clip of a show, or a short clip in front of a long one, that hold runs to minutes. With the hold on, there is no wait while the agent is down; any MiNiFi C++ process on the box counts as the agent, so with an agent running some other flow pass `--no-minifi`, or every clip waits out `--minifi-wait` on the card; and a restarted agent first finishes the frames it had queued when it stopped, so drain that backlog before a show, or the first clip waits for it. The bar's state chip reads `IN SYNC`, `BEHIND <n>s`, `AHEAD <n>s`, `PREV CLIP` or `NEXT CLIP`, `QUEUED`, or `AGENT DOWN`.
+The picture never waits for the agent. The bar's state chip reads:
 
-The hold counts the frames a clip should have at `--minifi-fps` (0.25), so that has to match the flow's Frames Per Second. The flow repo's `conf/config.yml` is its bench default, 1 fps. `python3 flow/build_flow.py --fps 0.25` rewrites it at 0.25; on an EFM class, `python3 flow/efm_flow.py set extract-frames "Frames Per Second=0.25"` and publish. A flow faster than `--minifi-fps` clears the hold early (a 1 fps flow clears it with under a quarter of the clip's frames scored), and the bar then trails the picture. A slower one never reaches the count, so every clip waits out `--minifi-wait`.
+| Chip | When |
+|---|---|
+| `IN SYNC` | the newest score at or behind the second on screen is at most one step (4 s) and a second old |
+| `BEHIND <n>s` | the newest score for this clip is n s behind the picture |
+| `QUEUED` | nothing of this clip is scored yet |
+| `AGENT DOWN` | no MiNiFi C++ process, or frames have waited 30 s with no new JSON |
 
-The links are tracked in `clips/.nanostream-links`. A link left by a run that was killed is either adopted (its cache copy is still there) or removed on the next start (it was the clip's last copy). A clip put in `clips/` by hand is never touched.
+Any MiNiFi C++ process on the box counts as the agent, so with an agent running some other flow pass `--no-minifi`.
 
-Six cores do not hold the stream, the agent and a desktop browser at once. Keep Chromium closed on the Jetson during a show. While the renderer is running it places the agent itself: every core while the picture waits on its scores, cores 4 and 5 at nice 15 while a clip plays (`--minifi-cores`, `--minifi-nice`), and it re-applies that every 2 s. `nano-stream agent-pin` is the same pin for when the renderer is not running. Run it during a show and the renderer puts its own placement back within 2 s.
+Six cores do not hold the stream, the agent and a desktop browser at once. Keep Chromium closed on the Jetson during a show. While the renderer is running it places the agent itself: cores 4 and 5 at nice 15 (`--minifi-cores`, `--minifi-nice`), re-applied every 2 s. `nano-stream agent-pin` is the same pin for when the renderer is not running. Run it during a show and the renderer puts its own placement back within 2 s.
 
 ## The Mac source
 

@@ -48,7 +48,6 @@ during this run (pruned after --out-keep-min). No clip is written to disk.
 """
 
 import argparse
-import concurrent.futures
 import glob
 import json
 import os
@@ -468,11 +467,8 @@ def loading_card(w, h, base, title, name, prog, lines, t):
     if total:
         f = min(done / total, 1.0)
         cv2.rectangle(img, (x0 + 2, y0 + 2), (x0 + 2 + int((x1 - x0 - 4) * f), y1 - 2), green, -1)
-        if prog.get("unit") == "frames":
-            txt = f"{f * 100:4.0f} %   {done} / {total} frames scored by MiNiFi"
-        else:
-            rate = done * 8 / max(time.time() - prog.get("t0", t), 0.1) / 1e6
-            txt = f"{f * 100:4.0f} %   {done / 1e6:.0f} / {total / 1e6:.0f} MB   {rate:.0f} Mbit/s"
+        rate = done * 8 / max(time.time() - prog.get("t0", t), 0.1) / 1e6
+        txt = f"{f * 100:4.0f} %   {done / 1e6:.0f} / {total / 1e6:.0f} MB   {rate:.0f} Mbit/s"
     else:
         sweep = int(t * 300) % (x1 - x0 - 120)
         cv2.rectangle(img, (x0 + 2 + sweep, y0 + 2), (x0 + 2 + sweep + 116, y1 - 2), green, -1)
@@ -669,16 +665,14 @@ def main():
     ap.add_argument("--start-at", help="start at the first video whose basename sorts >= this (e.g. 250123)")
     ap.add_argument("--hours", help="play only clips recorded in this hour range, from the HHMMSS in the "
                                     "name (YYMMDD_HHMMSS_...): 9-15 is daylight")
-    ap.add_argument("--minifi-clips", default="/tmp/minifi-detect/clips",
-                    help="the MiNiFi C++ agent's ListFile folder; each clip is hard-linked in here")
-    ap.add_argument("--minifi-meta", default="/tmp/minifi-detect/meta", help="where the agent writes its per-frame JSONs")
-    ap.add_argument("--minifi-out", default="/tmp/minifi-detect/out",
+    ap.add_argument("--minifi-meta", default="/dev/shm/minifi-detect/meta",
+                    help="where the agent writes its per-frame JSONs")
+    ap.add_argument("--minifi-out", default="/dev/shm/minifi-detect/out",
                     help="the agent's annotated JPEGs; the ones written during this run are pruned")
     ap.add_argument("--out-keep-min", type=float, default=20, help="minutes an annotated JPEG is kept; 0 keeps all")
-    ap.add_argument("--no-minifi", action="store_true", help="no MiNiFi bar and no clips handed to the agent")
+    ap.add_argument("--no-minifi", action="store_true", help="no MiNiFi bar and no frames handed to the agent")
     ap.add_argument("--minifi-cores", default="4,5",
-                    help="the cores the agent is held to while a clip plays (it gets every core while the picture "
-                         "waits on its scores); none leaves the agent where it is")
+                    help="the cores the agent is held to, so it never takes the stream's; none leaves it where it is")
     ap.add_argument("--minifi-nice", type=int, default=15, help="the lowest priority the agent's threads run at")
     ap.add_argument("--minifi-fps", type=float, default=0.25,
                     help="frames a second handed to the agent: one every 1/F seconds of picture")
@@ -689,11 +683,6 @@ def main():
     ap.add_argument("--minifi-window", type=int, default=6,
                     help="the most frames waiting for the agent; past it the oldest is dropped, so the agent "
                          "works near the picture and never on a backlog")
-    ap.add_argument("--minifi-sync", type=float, default=0.0,
-                    help="before a clip plays, hold on the card until the agent has scored this share of its "
-                         "frames (0, the default, never waits: the picture plays and the bar catches up)")
-    ap.add_argument("--minifi-wait", type=float, default=900,
-                    help="the longest that hold lasts, in seconds; then the clip plays anyway")
     a = ap.parse_args()
     if a.plates_every is None:
         a.plates_every = 10 if a.no_minifi else 30
@@ -712,14 +701,14 @@ def main():
         if MiniFiFeed is None:
             log("minifi_bar.py not found beside render_stream.py; no MiNiFi bar")
         else:
-            mfeed = MiniFiFeed(a.minifi_meta, a.minifi_clips, log, keep_links=2,
+            mfeed = MiniFiFeed(a.minifi_meta, log, frames_dir=a.minifi_frames,
                                out_dir=a.minifi_out, out_keep_min=a.out_keep_min)
-            mbar = MiniFiBar(mfeed)
+            mbar = MiniFiBar(mfeed, sync_s=1 / a.minifi_fps + 1)
             sampler = Sampler(a.minifi_frames, log, fps=a.minifi_fps, lead=a.minifi_lead,
                               window=a.minifi_window, zones=HUD_MASKS[a.mask_hud])
             log(f"minifi: frames {a.minifi_lead:.0f} s ahead of the picture, one every "
                 f"{1 / a.minifi_fps:.0f} s, into {a.minifi_frames} (at most {a.minifi_window})")
-            log(f"minifi bar: clips -> {a.minifi_clips}, JSONs <- {a.minifi_meta}")
+            log(f"minifi bar: JSONs <- {a.minifi_meta}")
     all_cores = sorted(os.sched_getaffinity(0))
     play_cores = None
     if mfeed is not None and a.minifi_cores != "none":
@@ -730,13 +719,8 @@ def main():
         else:
             mfeed.place(play_cores, a.minifi_nice)
             log(f"minifi: agent held to cores {a.minifi_cores} at nice {a.minifi_nice} while clips play")
-    playing = {"local": None}
-
     def on_term(signum, _frame):
-        # stop and next end the renderer with SIGTERM: hand back the agent's link
-        # to a clip on a local mount, then go
-        if mfeed is not None and playing["local"]:
-            mfeed.release(playing["local"])
+        # stop and next end the renderer with SIGTERM
         log(f"signal {signum}: exiting")
         raise SystemExit(0)
 
@@ -808,11 +792,6 @@ def main():
 
     threading.Thread(target=worker, daemon=True).start()
 
-    # --- the open side: a clip is played straight off the server, never downloaded ---
-    # local clips are handed to the agent on this thread: a clip on a mount is copied, not
-    # linked, and a copy must not hold the picture
-    feed_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="feed")
-
     # --- the encoder side ---
     enc = {"e": None, "w": a.width, "h": None, "last": None, "audio": a.audio}
     stats = {"n": 0, "clips": 0}
@@ -874,11 +853,6 @@ def main():
             lines = [f"{stats['n']} frames streamed   {state['passes']} inference passes   "
                      f"{stats['clips']} clips played   die {state['temp']} C",
                      time.strftime("%H:%M:%S") + f"   {t - t0:.0f} s"]
-            p = h.get("prog", {})
-            if p.get("unit") == "frames" and mfeed is not None and mfeed.latest_clip:
-                # a restarted agent first finishes the frames it had queued, from other clips
-                lines.insert(0, f"MiNiFi is working on {mfeed.latest_clip}, "
-                                f"{mfeed.scored(mfeed.latest_clip)} frames scored")
             card = loading_card(w, hh, enc["last"], reason, name, h.get("prog", {}), lines, t)
             emit(card, (name, reason))
             held += 1
@@ -898,37 +872,6 @@ def main():
         lo, hi = (int(x) for x in a.hours.split("-"))
         m = re.match(r"\d{6}_(\d{2})\d{4}_", os.path.basename(urllib.parse.unquote(path)))
         return bool(m) and lo <= int(m.group(1)) < hi
-
-    def wait_for_agent(stem, duration, name):
-        """Hold on the card until the agent has scored a.minifi_sync of the clip,
-        so the bar matches the picture from its first second. The renderer
-        keeps clips ahead, so after the first clip this wait is normally zero.
-        No wait when the agent is down; never longer than a.minifi_wait."""
-        need = max(1, int(duration * a.minifi_fps * a.minifi_sync))
-        if mfeed.scored(stem) >= need:
-            return
-        if mfeed.agent["pid"] is None:
-            log(f"minifi: agent down, playing {name} without waiting for its scores")
-            return
-        h = {"done": threading.Event(), "prog": {"unit": "frames", "total": need, "bytes": mfeed.scored(stem)}}
-        if play_cores:
-            mfeed.place(all_cores, a.minifi_nice)      # nothing to play yet: the agent may use every core
-        t0 = time.time()
-
-        def watch():
-            while time.time() - t0 < a.minifi_wait:
-                h["prog"]["bytes"] = mfeed.scored(stem)
-                if h["prog"]["bytes"] >= need or mfeed.agent["pid"] is None:
-                    break
-                time.sleep(0.5)
-            h["done"].set()
-        threading.Thread(target=watch, daemon=True).start()
-        hold("MiNiFi is scoring the next clip", h, name)
-        if play_cores:
-            mfeed.place(play_cores, a.minifi_nice)
-        got = mfeed.scored(stem)
-        log(f"minifi: {got} of {need} frames scored for {name} after {time.time() - t0:.0f} s"
-            + ("" if got >= need else "; playing anyway"))
 
     def open_clip(path, name):
         """Open a clip off the server, retrying with the stream held on the card;
@@ -1015,15 +958,9 @@ def main():
                 reader = open_clip(path, name)
                 if reader is None:
                     continue
-            local = None if path.startswith("http") else path
-            if mfeed is not None and local:
-                feed_pool.submit(mfeed.feed, local)     # a no-op for a clip already handed over
-            playing["local"] = local
             src_fps = reader.fps
             duration = reader.duration
             stem = os.path.splitext(urllib.parse.unquote(name))[0]     # the agent's video.clip
-            if mfeed is not None and a.minifi_sync > 0:
-                wait_for_agent(stem, duration, name)
             stats["clips"] += 1
             log(f"playing {name} @ {src_fps:.2f} fps")
             n = 0
@@ -1075,9 +1012,6 @@ def main():
             elif reader.frames and n < reader.frames - src_fps:
                 log(f"{name}: ended at frame {n} of {reader.frames}")
             reader.close()
-            playing["local"] = None
-            if mfeed is not None and local:
-                mfeed.release(local)
         if nxt:
             nxt[1].close()
         if not a.loop:
