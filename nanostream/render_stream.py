@@ -657,6 +657,9 @@ def main():
                     help="seconds the encoder may refuse frames before it is restarted")
     ap.add_argument("--open-retries", type=int, default=4,
                     help="tries at opening a clip off the server before it is skipped; a 404 skips it at once")
+    ap.add_argument("--buffer", type=float, default=5.0,
+                    help="seconds of decoded frames held ahead of the picture, so a slow read off the Mac's "
+                         "Wi-Fi is not a freeze")
     ap.add_argument("--preopen", type=float, default=10.0,
                     help="seconds before a clip ends that the next one is opened, so the cut is immediate")
     ap.add_argument("--audio", help="ALSA capture for live commentary, e.g. plughw:2,0 (default: silent track)")
@@ -684,6 +687,7 @@ def main():
                     help="the most frames waiting for the agent; past it the oldest is dropped, so the agent "
                          "works near the picture and never on a backlog")
     a = ap.parse_args()
+    depth = max(30, int(a.buffer * a.fps))      # a clip reader's queue, in frames
     if a.plates_every is None:
         a.plates_every = 10 if a.no_minifi else 30
 
@@ -885,7 +889,7 @@ def main():
                 log(f"the server answers no byte ranges, so {path} cannot be played off it; "
                     "update the Mac to mac/serve-clips.py (bash mac/install-launchd.sh <folder>)")
             elif verdict == "ok":
-                reader = ClipReader(path)
+                reader = ClipReader(path, depth=depth)
                 if not reader.opened.wait(0.5):
                     hold("Loading the next clip", {"done": reader.opened}, name)
                 if reader.wait_open(0):
@@ -982,7 +986,7 @@ def main():
                     break
                 if (nxt is None and i + 1 < len(pending) and reader.frames
                         and n >= reader.frames - a.preopen * src_fps):
-                    nxt = (pending[i + 1], ClipReader(pending[i + 1]))
+                    nxt = (pending[i + 1], ClipReader(pending[i + 1], depth=depth))
                 frame = resize(frame)
                 # hand the newest frame to the worker only when it is idle; a
                 # JPEG at quality 80 costs ~3 ms here

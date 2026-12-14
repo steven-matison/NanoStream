@@ -165,6 +165,7 @@ Renderer options go in `NANO_STREAM_ARGS` before `start`:
 | `--plates-every N` | 10, or 30 with the bar | the plate pass on every Nth inference pass; the rest are detection only |
 | `--records <file>` | | also append one JSON record per plate pass to this file |
 | `--no-minifi` | bar on | no MiNiFi bar and no clips handed to the agent |
+| `--buffer S` | 5 | seconds of decoded frames held ahead of the picture (about 2.8 MB a frame at 720p), so a slow read off the Mac's Wi-Fi is not a freeze |
 | `--preopen S` | 10 | seconds before a clip ends that the next one is opened off the server, so the cut is immediate |
 | `--open-retries N` | 4 | tries at opening a clip before it is skipped; a 404 skips it at once |
 | `--minifi-fps F` | 0.25 | frames a second handed to the agent: one every 1/F seconds of picture |
